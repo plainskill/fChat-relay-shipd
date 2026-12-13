@@ -40,6 +40,18 @@ func NewStorage(dbPath string) (*Storage, error) {
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_inboxes_user_room ON inboxes(user_pubkey, room_id);
 		CREATE INDEX IF NOT EXISTS idx_inboxes_message ON inboxes(message_id);
+
+		-- Every pubkey that has ever subscribed to a room. This is what
+		-- makes offline delivery work: messages are stored for all known
+		-- members, not only those subscribed at send time. (The relay
+		-- already learns pubkey+room on every subscribe; this just
+		-- persists that knowledge.)
+		CREATE TABLE IF NOT EXISTS room_members (
+			room_id TEXT NOT NULL,
+			user_pubkey TEXT NOT NULL,
+			first_seen INTEGER NOT NULL,
+			PRIMARY KEY (room_id, user_pubkey)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -103,6 +115,37 @@ func (s *Storage) StoreForSubscribers(subscriberPubkeys []string, roomID string,
 	if err := tx.Commit(); err != nil {
 		log.Printf("storage: failed to commit message: %v", err)
 	}
+}
+
+// RememberMember records that pubkey has joined roomID (idempotent).
+func (s *Storage) RememberMember(roomID, pubkey string) {
+	if roomID == "" || pubkey == "" {
+		return
+	}
+	_, err := s.db.Exec(
+		"INSERT OR IGNORE INTO room_members (room_id, user_pubkey, first_seen) VALUES (?, ?, ?)",
+		roomID, pubkey, time.Now().UnixMilli(),
+	)
+	if err != nil {
+		log.Printf("storage: failed to remember member for room %s: %v", roomID, err)
+	}
+}
+
+// GetMembers returns every pubkey that has ever subscribed to roomID.
+func (s *Storage) GetMembers(roomID string) []string {
+	rows, err := s.db.Query("SELECT user_pubkey FROM room_members WHERE room_id = ?", roomID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var members []string
+	for rows.Next() {
+		var pk string
+		if err := rows.Scan(&pk); err == nil {
+			members = append(members, pk)
+		}
+	}
+	return members
 }
 
 func (s *Storage) GetMessages(userPubkey, roomID string, since int64) ([]json.RawMessage, error) {

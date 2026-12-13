@@ -371,6 +371,9 @@ func (h *Hub) handleSubscribe(client *Client, envelope map[string]json.RawMessag
 	client.roomID = roomID
 	room := h.getOrCreateRoom(roomID)
 	room.subscribe(client)
+	// Persist membership so messages sent while this peer is offline are
+	// still stored for them and delivered on their next sync.
+	h.storage.RememberMember(roomID, client.pubkey)
 
 	req, _ := json.Marshal(map[string]string{"type": "read_receipt_request", "roomId": roomID})
 	room.broadcastExcept(req, client)
@@ -411,7 +414,21 @@ func (h *Hub) handleRoomMessage(client *Client, envelope map[string]json.RawMess
 	}
 
 	roomID := client.roomID
-	subscriberPubkeys := room.subscriberPubkeys()
+	// Recipients = current subscribers ∪ every pubkey that has ever
+	// joined this room. The latter is what makes offline delivery work:
+	// a member who was offline at send time still gets an inbox copy and
+	// fetches it on their next sync_request.
+	recipientSet := make(map[string]struct{})
+	for _, pk := range room.subscriberPubkeys() {
+		recipientSet[pk] = struct{}{}
+	}
+	for _, pk := range h.storage.GetMembers(roomID) {
+		recipientSet[pk] = struct{}{}
+	}
+	subscriberPubkeys := make([]string, 0, len(recipientSet))
+	for pk := range recipientSet {
+		subscriberPubkeys = append(subscriberPubkeys, pk)
+	}
 	h.storageWg.Add(1)
 	go func() {
 		defer h.storageWg.Done()

@@ -110,6 +110,38 @@ func TestEvictOlderThan(t *testing.T) {
 	}
 }
 
+// Offline delivery: a member who subscribed earlier (and is now offline)
+// must still receive messages stored for the room's known members.
+func TestRememberMember_OfflineDelivery(t *testing.T) {
+	s := tempDB(t)
+	s.RememberMember("room1", "offline-user")
+	s.RememberMember("room1", "offline-user") // idempotent
+	s.RememberMember("room1", "sender")
+
+	members := s.GetMembers("room1")
+	if len(members) != 2 {
+		t.Fatalf("GetMembers = %v, want 2 members", members)
+	}
+
+	// Sender sends while offline-user is not subscribed anywhere; the hub
+	// stores for GetMembers(room) — simulate that recipient list here.
+	s.StoreForSubscribers(members, "room1", json.RawMessage(`{"text":"while offline"}`), 1000)
+
+	msgs, err := s.GetMessages("offline-user", "room1", 0)
+	if err != nil {
+		t.Fatalf("GetMessages() error: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("offline member messages = %d, want 1 (offline delivery)", len(msgs))
+	}
+
+	// A pubkey that never joined gets nothing.
+	msgs, _ = s.GetMessages("never-joined", "room1", 0)
+	if len(msgs) != 0 {
+		t.Errorf("non-member messages = %d, want 0", len(msgs))
+	}
+}
+
 func TestStoreForSubscribers_SingleWrite(t *testing.T) {
 	s := tempDB(t)
 	data := json.RawMessage(`{"text":"single"}`)
