@@ -1,0 +1,9 @@
+.git
+.shipd.env
+*.db
+*.db-wal
+*.db-shm
+*.log
+/fchat-relay
+/dist
+README.md

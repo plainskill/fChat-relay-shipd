@@ -1,0 +1,7 @@
+/fchat-relay
+*.db
+*.db-wal
+*.db-shm
+*.log
+dist/
+.shipd.env
