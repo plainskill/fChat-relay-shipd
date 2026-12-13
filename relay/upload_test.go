@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
@@ -6,9 +8,30 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
+
+// TestMain points the dlvr.sh/0x0.st upstreams at a local test server.
+// Without this, any test whose request passes the origin/usage-key gates
+// falls through to the real third-party hosts (120s timeouts, flaky CI).
+func TestMain(m *testing.M) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/api/upload") {
+			io.WriteString(w, `{"url":"https://upstream.invalid/file"}`)
+			return
+		}
+		io.WriteString(w, "https://upstream.invalid/file\n")
+	})
+	srv := httptest.NewServer(mux)
+	uploadTarget = srv.URL + "/api/upload"
+	uploadTargetAlt = srv.URL
+	code := m.Run()
+	srv.Close()
+	os.Exit(code)
+}
 
 // makeUploadRequest creates a minimal multipart POST with a dummy file.
 func makeUploadRequest(t *testing.T, handler http.HandlerFunc, origin, usageKey, slinkURL, slinkKey string) *httptest.ResponseRecorder {
@@ -238,6 +261,9 @@ func TestUploadHandler_SSRF_RejectsUnresolvable(t *testing.T) {
 }
 
 func TestUploadHandler_SSRF_AllowsValidHTTPS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("network-dependent: hits real third-party upload hosts")
+	}
 	handler := NewUploadHandler(nil, "")
 	// Valid HTTPS, non-private. The handler will then try to make a real
 	// HTTP request to this server, which will fail — that's expected and
@@ -254,6 +280,9 @@ func TestUploadHandler_SSRF_AllowsValidHTTPS(t *testing.T) {
 }
 
 func TestUploadHandler_SSRF_AllowsWithSlinkKey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("network-dependent: hits real third-party upload hosts")
+	}
 	handler := NewUploadHandler(nil, "")
 	w := makeUploadRequest(t, handler, "", "", "https://example.com", "my-slink-key")
 	if w.Code == http.StatusBadRequest {
@@ -276,6 +305,9 @@ func TestUploadHandler_CORSHeaders(t *testing.T) {
 // TestUploadHandler_SlinkRejectedStatusCode tests the info-leak nit:
 // the handler echoes upstream status codes on slink rejection.
 func TestUploadHandler_SlinkRejectedStatusCode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("network-dependent: hits real third-party upload hosts")
+	}
 	// This is a behavioral test — confirming the current behavior.
 	// The review noted this as a minor info leak.
 	// For now, test that a slink proxy attempt that reaches the HTTP

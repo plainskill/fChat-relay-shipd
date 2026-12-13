@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
@@ -55,24 +57,26 @@ func NewWebSocketHandler(hub *Hub, allowedOrigins []string, trustedProxies int) 
 }
 
 func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.hub.canAcceptConn() {
-		http.Error(w, "too many connections", http.StatusServiceUnavailable)
-		return
-	}
-
 	ip := h.extractIP(r)
 	if !h.hub.checkIPRateLimit(ip) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
 
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Printf("upgrade error: %v", err)
+	// Reserve a connection slot atomically *before* the upgrade so a burst
+	// of simultaneous handshakes cannot overshoot maxConns (the old
+	// load-then-increment check was TOCTOU).
+	if !h.hub.tryIncConn() {
+		http.Error(w, "too many connections", http.StatusServiceUnavailable)
 		return
 	}
 
-	h.hub.incConn()
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		h.hub.decConn()
+		log.Printf("upgrade error: %v", err)
+		return
+	}
 
 	nonce, err := GenerateNonce()
 	if err != nil {
@@ -88,6 +92,9 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		nonce:         nonce,
 		rateLimiter:   NewRateLimiter(h.hub.msgRate, h.hub.msgBurst),
 		syncLimiter:   NewRateLimiter(0.2, 3), // max 3 sync requests per 15 seconds, per client
+		authLimiter:   NewRateLimiter(1.0, 3), // pre-auth attempts: burst 3, then 1/s
+		authDeadline:  time.Now().Add(authTimeout),
+		authDone:      make(chan struct{}),
 		authenticated: false,
 	}
 
@@ -102,11 +109,13 @@ func (h *WebSocketHandler) extractIP(r *http.Request) string {
 	if h.trustedProxies > 0 {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
 			parts := strings.Split(fwd, ",")
-			idx := len(parts) - h.trustedProxies
-			if idx < 0 {
-				idx = 0
+			// Only trust the header when the chain is longer than the
+			// configured proxy count; otherwise the first entry is
+			// attacker-controlled and would reset per-IP rate limits.
+			if len(parts) > h.trustedProxies {
+				idx := len(parts) - h.trustedProxies
+				return strings.TrimSpace(parts[idx])
 			}
-			return strings.TrimSpace(parts[idx])
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -117,25 +126,90 @@ func (h *WebSocketHandler) extractIP(r *http.Request) string {
 }
 
 type Client struct {
-	hub           *Hub
-	conn          *websocket.Conn
-	send          chan []byte
-	closeOnce     sync.Once
-	closed        atomic.Bool
-	nonce         string
-	pubkey        string
-	username      string
-	roomID        string
+	hub       *Hub
+	conn      *websocket.Conn
+	send      chan []byte
+	sendMu    sync.Mutex
+	closeOnce sync.Once
+	closed    atomic.Bool
+	nonce     string
+	pubkey    string
+	username  string
+	roomID    string
+	// authenticated is owned by the Hub goroutine (read/written only
+	// there). readPump learns about auth via authDone instead of reading
+	// this bool across goroutines.
 	authenticated bool
+	authDone      chan struct{}
+	authDoneOnce  sync.Once
+	authDeadline  time.Time
+	authAttempts  int // Hub goroutine only
+	authLimiter   *RateLimiter
 	rateLimiter   *RateLimiter
 	syncLimiter   *RateLimiter
 }
 
+func (c *Client) markAuthenticated() {
+	c.authenticated = true
+	if c.authDone != nil {
+		c.authDoneOnce.Do(func() { close(c.authDone) })
+	}
+}
+
+func (c *Client) isAuthenticated() bool {
+	if c.authDone == nil {
+		return c.authenticated
+	}
+	select {
+	case <-c.authDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// terminate forcibly drops the connection (failed-auth cap, auth limiter).
+// Safe to call from the Hub goroutine; readPump's recv loop will exit and
+// deliver the unregister.
+func (c *Client) terminate() {
+	c.closeSend()
+	if c.conn != nil {
+		c.conn.Close()
+	}
+}
+
 func (c *Client) closeSend() {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.closeSendLocked()
+}
+
+// closeSendLocked closes the send channel; caller must hold sendMu.
+func (c *Client) closeSendLocked() {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		close(c.send)
+		if c.send != nil {
+			close(c.send)
+		}
 	})
+}
+
+// trySend queues data without ever sending on a closed channel. It reports
+// false when the client is closed or its buffer is full (slow consumer),
+// closing the send channel in the latter case.
+func (c *Client) trySend(data []byte) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.closed.Load() {
+		return false
+	}
+	select {
+	case c.send <- data:
+		return true
+	default:
+		c.closeSendLocked()
+		return false
+	}
 }
 
 func (c *Client) isClosed() bool {
@@ -144,18 +218,34 @@ func (c *Client) isClosed() bool {
 
 func (c *Client) readPump() {
 	defer func() {
-		c.hub.unregister <- c
+		// Unbuffered unregister is consumed by Hub.Run; if the Hub has
+		// already stopped (shutdown), don't block forever.
+		select {
+		case c.hub.unregister <- c:
+		case <-c.hub.done:
+		}
 		c.conn.Close()
 	}()
 
 	c.conn.SetReadLimit(maxMessageSize)
-	c.conn.SetReadDeadline(time.Now().Add(authTimeout))
 	c.conn.SetPongHandler(func(string) error {
 		c.conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
 
 	for {
+		// Absolute deadline for unauthenticated connections: junk traffic
+		// must not extend it (the old code reset a fresh 30s window on
+		// every message, letting idle unauthenticated sockets live
+		// forever). Authenticated clients get the pong window.
+		if c.isAuthenticated() {
+			c.conn.SetReadDeadline(time.Now().Add(pongWait))
+		} else if !c.authDeadline.IsZero() {
+			c.conn.SetReadDeadline(c.authDeadline)
+		} else {
+			c.conn.SetReadDeadline(time.Now().Add(authTimeout))
+		}
+
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
@@ -164,20 +254,15 @@ func (c *Client) readPump() {
 			break
 		}
 
-		if !c.authenticated {
-			c.conn.SetReadDeadline(time.Now().Add(authTimeout))
-		} else {
-			c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		}
-
 		msgCopy := make([]byte, len(message))
 		copy(msgCopy, message)
+		// Backpressure, not goroutine spawning: block until the Hub takes
+		// the message (or shutdown). Overflow previously created one
+		// blocked goroutine per message, each retaining up to 1 MiB.
 		select {
 		case c.hub.incoming <- &IncomingMessage{client: c, data: msgCopy}:
-		default:
-			go func() {
-				c.hub.incoming <- &IncomingMessage{client: c, data: msgCopy}
-			}()
+		case <-c.hub.done:
+			return
 		}
 	}
 }

@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"log"
 	"regexp"
@@ -9,6 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 )
+
+const maxAuthAttempts = 5
 
 var usernameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var roomIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
@@ -49,8 +54,16 @@ type Hub struct {
 	ipRateLimits map[string]*ipRateEntry
 	ipMu         sync.Mutex
 
-	storageWg sync.WaitGroup
-	closeCh   chan struct{}
+	storageWg  sync.WaitGroup
+	closeCh    chan struct{}
+	done       chan struct{} // closed on Close; releases pump goroutines
+	runDone    chan struct{} // closed when Run returns
+	runStarted atomic.Bool
+	closeOnce  sync.Once
+
+	// syncLimiters is per-pubkey (survives reconnects); only touched by
+	// the Hub goroutine in handleSyncRequest.
+	syncLimiters map[string]*RateLimiter
 }
 
 func NewHub(usageKey string, storage *Storage, maxMsgAge time.Duration, msgRate float64, msgBurst int, maxConns int64) *Hub {
@@ -66,6 +79,9 @@ func NewHub(usageKey string, storage *Storage, maxMsgAge time.Duration, msgRate 
 		incoming:     make(chan *IncomingMessage, sendBufSize),
 		ipRateLimits: make(map[string]*ipRateEntry),
 		closeCh:      make(chan struct{}),
+		done:         make(chan struct{}),
+		runDone:      make(chan struct{}),
+		syncLimiters: make(map[string]*RateLimiter),
 	}
 }
 
@@ -78,6 +94,24 @@ func (h *Hub) canAcceptConn() bool {
 
 func (h *Hub) incConn() {
 	h.connCount.Add(1)
+}
+
+// tryIncConn atomically reserves a connection slot (CAS loop) so concurrent
+// handshakes cannot overshoot maxConns between check and increment.
+func (h *Hub) tryIncConn() bool {
+	if h.maxConns <= 0 {
+		h.connCount.Add(1)
+		return true
+	}
+	for {
+		cur := h.connCount.Load()
+		if cur >= h.maxConns {
+			return false
+		}
+		if h.connCount.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
 }
 
 func (h *Hub) decConn() {
@@ -109,11 +143,32 @@ func (h *Hub) evictStaleIPRateLimits() {
 }
 
 func (h *Hub) Close() {
-	close(h.closeCh)
+	h.closeOnce.Do(func() {
+		close(h.closeCh)
+		close(h.done)
+		// Drop every live client so pumps exit instead of leaking.
+		h.roomsMu.RLock()
+		for _, room := range h.rooms {
+			room.mu.RLock()
+			for c := range room.subscribers {
+				c.terminate()
+			}
+			room.mu.RUnlock()
+		}
+		h.roomsMu.RUnlock()
+	})
+	// Wait for Run to stop accepting work before waiting on storage:
+	// storageWg.Add happens only on the Run goroutine, so after runDone
+	// no Add can race this Wait.
+	if h.runStarted.Load() {
+		<-h.runDone
+	}
 	h.storageWg.Wait()
 }
 
 func (h *Hub) Run() {
+	h.runStarted.Store(true)
+	defer close(h.runDone)
 	for {
 		select {
 		case client := <-h.unregister:
@@ -158,10 +213,23 @@ func (h *Hub) handleUnregister(client *Client) {
 }
 
 func (h *Hub) sendToClient(client *Client, data []byte) {
-	select {
-	case client.send <- data:
-	default:
-		client.closeSend()
+	client.trySend(data)
+}
+
+// authFail counts a failed auth attempt, reports it, rotates the nonce for
+// another try, and terminates the connection after maxAuthAttempts.
+func (h *Hub) authFail(client *Client, reason string) {
+	client.authAttempts++
+	resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": reason})
+	h.sendToClient(client, resp)
+	if client.authAttempts >= maxAuthAttempts {
+		client.terminate()
+		return
+	}
+	if nonce, err := GenerateNonce(); err == nil {
+		client.nonce = nonce
+		challengeMsg, _ := json.Marshal(map[string]string{"type": "challenge", "nonce": nonce})
+		h.sendToClient(client, challengeMsg)
 	}
 }
 
@@ -180,12 +248,19 @@ func (h *Hub) handleMessage(msg *IncomingMessage) {
 
 	if !msg.client.authenticated {
 		if msgType == "auth" {
+			// Bound pre-auth work on the Hub goroutine: without this, one
+			// unauthenticated connection could flood ECDSA verifications
+			// and stall every authenticated client.
+			if msg.client.authLimiter != nil && !msg.client.authLimiter.Allow() {
+				msg.client.terminate()
+				return
+			}
 			h.handleAuth(msg.client, envelope)
 		}
 		return
 	}
 
-	if !msg.client.rateLimiter.Allow() {
+	if msg.client.rateLimiter != nil && !msg.client.rateLimiter.Allow() {
 		resp, _ := json.Marshal(map[string]string{"type": "rate_limited"})
 		h.sendToClient(msg.client, resp)
 		return
@@ -211,71 +286,67 @@ func (h *Hub) handleAuth(client *Client, envelope map[string]json.RawMessage) {
 	var pubkey, username, sig, nonce, usageKey string
 	if v, ok := envelope["pubkey"]; ok {
 		if err := json.Unmarshal(v, &pubkey); err != nil {
-			resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_pubkey"})
-			h.sendToClient(client, resp)
+			h.authFail(client, "invalid_pubkey")
 			return
 		}
 	}
 	if v, ok := envelope["username"]; ok {
 		if err := json.Unmarshal(v, &username); err != nil {
-			resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_username"})
-			h.sendToClient(client, resp)
+			h.authFail(client, "invalid_username")
 			return
 		}
 	}
 	if v, ok := envelope["sig"]; ok {
 		if err := json.Unmarshal(v, &sig); err != nil {
-			resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_sig"})
-			h.sendToClient(client, resp)
+			h.authFail(client, "invalid_sig")
 			return
 		}
 	}
 	if v, ok := envelope["nonce"]; ok {
 		if err := json.Unmarshal(v, &nonce); err != nil {
-			resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_nonce"})
-			h.sendToClient(client, resp)
+			h.authFail(client, "invalid_nonce")
 			return
 		}
 	}
 	if v, ok := envelope["usageKey"]; ok {
 		if err := json.Unmarshal(v, &usageKey); err != nil {
-			resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_usage_key"})
-			h.sendToClient(client, resp)
+			h.authFail(client, "invalid_usage_key")
 			return
 		}
 	}
 
 	if nonce != client.nonce {
-		resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_nonce"})
-		h.sendToClient(client, resp)
+		h.authFail(client, "invalid_nonce")
 		return
 	}
 
-	if h.usageKey != "" && usageKey != h.usageKey {
-		resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_usage_key"})
-		h.sendToClient(client, resp)
+	if h.usageKey != "" && subtle.ConstantTimeCompare([]byte(usageKey), []byte(h.usageKey)) != 1 {
+		h.authFail(client, "invalid_usage_key")
 		return
 	}
 
 	if !isValidUsername(username) {
-		resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_username"})
-		h.sendToClient(client, resp)
+		h.authFail(client, "invalid_username")
 		return
 	}
 
 	if !VerifySignature(pubkey, sig, nonce) {
-		resp, _ := json.Marshal(map[string]string{"type": "auth_fail", "reason": "invalid_signature"})
-		h.sendToClient(client, resp)
+		h.authFail(client, "invalid_signature")
 		return
 	}
 
-	client.authenticated = true
-	client.pubkey = pubkey
+	canonical, ok := CanonicalPubkey(pubkey)
+	if !ok {
+		h.authFail(client, "invalid_pubkey")
+		return
+	}
+	client.markAuthenticated()
+	client.pubkey = canonical
 	client.username = username
 
 	resp, _ := json.Marshal(map[string]string{"type": "auth_ok"})
 	h.sendToClient(client, resp)
-	log.Printf("client authenticated: %s (%s)", username, pubkey[:16])
+	log.Printf("client authenticated: %s (%s)", username, canonical[:16])
 }
 
 func (h *Hub) handleSubscribe(client *Client, envelope map[string]json.RawMessage) {
@@ -320,7 +391,7 @@ func (h *Hub) handleRoomMessage(client *Client, envelope map[string]json.RawMess
 	h.roomsMu.RLock()
 	room, ok := h.rooms[client.roomID]
 	h.roomsMu.RUnlock()
-	if !ok {
+	if !ok || !room.isSubscriber(client) {
 		return
 	}
 
@@ -333,17 +404,21 @@ func (h *Hub) handleRoomMessage(client *Client, envelope map[string]json.RawMess
 		msgTs.Ts = now
 	} else {
 		const maxFutureDrift = 5 * 60 * 1000
-		const maxPastDrift = 24 * 60 * 60 * 1000
+		const maxPastDrift = 60 * 60 * 1000 // 1h (was 24h: backdating evaded sync/eviction)
 		if msgTs.Ts > now+maxFutureDrift || msgTs.Ts < now-maxPastDrift {
 			return
 		}
 	}
 
+	roomID := client.roomID
 	subscriberPubkeys := room.subscriberPubkeys()
 	h.storageWg.Add(1)
 	go func() {
 		defer h.storageWg.Done()
-		h.storage.StoreForSubscribers(subscriberPubkeys, client.roomID, message, msgTs.Ts)
+		// Store under the *server* receipt timestamp so client-supplied
+		// ts cannot break sync ordering, since-filtering, or eviction.
+		// The payload (and its client ts) is stored verbatim.
+		h.storage.StoreForSubscribers(subscriberPubkeys, roomID, message, now)
 	}()
 
 	broadcast, _ := json.Marshal(map[string]interface{}{
@@ -364,7 +439,7 @@ func (h *Hub) handleReadReceipt(client *Client, envelope map[string]json.RawMess
 	h.roomsMu.RLock()
 	room, ok := h.rooms[client.roomID]
 	h.roomsMu.RUnlock()
-	if !ok {
+	if !ok || !room.isSubscriber(client) {
 		return
 	}
 
@@ -373,7 +448,8 @@ func (h *Hub) handleReadReceipt(client *Client, envelope map[string]json.RawMess
 	forward["roomId"] = client.roomID
 	forward["from"] = client.pubkey
 	for k, v := range envelope {
-		if k != "type" {
+		// Trusted fields are stamped above; never let the sender's copy win.
+		if k != "type" && k != "from" && k != "roomId" {
 			forward[k] = json.RawMessage(v)
 		}
 	}
@@ -395,14 +471,28 @@ func (h *Hub) handleSyncRequest(client *Client, envelope map[string]json.RawMess
 		return
 	}
 
-	if !client.syncLimiter.Allow() {
+	// Per-connection limiter, plus a per-pubkey limiter that survives
+	// reconnects (a fresh connection used to reset the burst allowance).
+	if client.syncLimiter != nil && !client.syncLimiter.Allow() {
 		resp, _ := json.Marshal(map[string]string{"type": "rate_limited", "reason": "sync rate limited"})
 		h.sendToClient(client, resp)
 		return
 	}
+	if client.pubkey != "" {
+		lim, ok := h.syncLimiters[client.pubkey]
+		if !ok {
+			lim = NewRateLimiter(0.2, 3)
+			h.syncLimiters[client.pubkey] = lim
+		}
+		if !lim.Allow() {
+			resp, _ := json.Marshal(map[string]string{"type": "rate_limited", "reason": "sync rate limited"})
+			h.sendToClient(client, resp)
+			return
+		}
+	}
 
 	var roomID string
-	var since float64
+	var since int64
 	if v, ok := envelope["roomId"]; ok {
 		if err := json.Unmarshal(v, &roomID); err != nil {
 			return
@@ -417,15 +507,24 @@ func (h *Hub) handleSyncRequest(client *Client, envelope map[string]json.RawMess
 		}
 	}
 
-	messages, err := h.storage.GetMessages(client.pubkey, client.roomID, int64(since))
-	if err == nil {
+	// DB query + marshal run off the Hub goroutine so a full-history sync
+	// cannot stall subscribe/broadcast/unregister for everyone else.
+	pubkey, roomIDForSync := client.pubkey, client.roomID
+	go func() {
+		messages, err := h.storage.GetMessages(pubkey, roomIDForSync, since)
+		if err != nil {
+			return
+		}
+		if messages == nil {
+			messages = []json.RawMessage{}
+		}
 		resp, _ := json.Marshal(map[string]interface{}{
 			"type":     "sync_response",
-			"roomId":   client.roomID,
+			"roomId":   roomIDForSync,
 			"messages": messages,
 		})
 		h.sendToClient(client, resp)
-	}
+	}()
 }
 
 func (h *Hub) handleUnsubscribe(client *Client) {

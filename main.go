@@ -149,6 +149,19 @@ func main() {
 		}
 	}
 
+	// Fail fast on misconfiguration (parity with upstream main.go):
+	// negative limits would deny everything, non-positive max age would
+	// evict everything, and a lone TLS cert/key must not silently mean plaintext.
+	if msgRate < 0 || msgBurst < 0 || maxConns < 0 || trustedProxies < 0 {
+		log.Fatalf("invalid limits: msg-rate/msg-burst/max-conns/trusted-proxies must be >= 0")
+	}
+	if maxMsgAge <= 0 {
+		log.Fatalf("invalid max message age %v: must be > 0", maxMsgAge)
+	}
+	if (tlsCert == "") != (tlsKey == "") {
+		log.Fatalf("tls cert and key must be set together (refusing to silently fall back to plaintext)")
+	}
+
 	storage, err := relay.NewStorage(dbPath)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)

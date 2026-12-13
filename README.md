@@ -4,7 +4,9 @@
 [shipd](https://github.com/plainskill/shipd): `git push`, then `shipd deploy`.
 
 This repo is the relay from fChat (`main.go` + `relay/` package) with a
-shipd-friendly front door:
+shipd-friendly front door. Canonical home is Forgejo
+(gt.plainskill.net/plainskill/fChat-relay-shipd); GitHub is a mirror.
+Requires v0.2.0+ fChat clients (domain-separated DER relay auth):
 
 - listens on `$PORT` (shipd convention), else `-addr`, else `:8080`
 - stores its SQLite database at **`/data/relay.db`** when `/data` exists

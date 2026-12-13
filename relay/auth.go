@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
@@ -18,6 +20,39 @@ func GenerateNonce() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// relayAuthDomain domain-separates relay authentication signatures from
+// every other signed payload in the protocol. Clients sign
+// relayAuthDomain+"\n"+nonce; a malicious relay can no longer harvest a
+// signature over a bare nonce and replay it as a chat/vote payload.
+const relayAuthDomain = "fchat-relay-auth-v1"
+
+func authDigest(nonce string) []byte {
+	h := sha256.Sum256([]byte(relayAuthDomain + "\n" + nonce))
+	return h[:]
+}
+
+// CanonicalPubkey re-encodes a P-256 pubkey as padded lowercase hex so the
+// same key presented in different hex cases is one identity.
+func CanonicalPubkey(pubkeyHex string) (string, bool) {
+	if len(pubkeyHex) != 128 {
+		return "", false
+	}
+	xBytes, err := hex.DecodeString(pubkeyHex[:64])
+	if err != nil {
+		return "", false
+	}
+	yBytes, err := hex.DecodeString(pubkeyHex[64:])
+	if err != nil {
+		return "", false
+	}
+	x := new(big.Int).SetBytes(xBytes)
+	y := new(big.Int).SetBytes(yBytes)
+	if !elliptic.P256().IsOnCurve(x, y) {
+		return "", false
+	}
+	return fmt.Sprintf("%064x%064x", x, y), true
 }
 
 func VerifySignature(pubkeyHex, signatureB64, nonce string) bool {
@@ -52,13 +87,30 @@ func VerifySignature(pubkeyHex, signatureB64, nonce string) bool {
 		return false
 	}
 
-	r, s, err := parseECDSASignature(sigBytes)
-	if err != nil {
+	// Accept DER (canonical) and raw P1363 r||s (what WebCrypto emits).
+	// A raw signature can coincidentally start with 0x30, so fall back to
+	// raw parsing when DER parsing fails on a 64-byte signature.
+	var r, s *big.Int
+	if len(sigBytes) > 0 && sigBytes[0] == 0x30 {
+		r, s, err = parseECDSASignature(sigBytes)
+	}
+	if (err != nil || r == nil) && len(sigBytes) == 64 {
+		err = nil
+		r = new(big.Int).SetBytes(sigBytes[:32])
+		s = new(big.Int).SetBytes(sigBytes[32:])
+	}
+	if err != nil || r == nil {
+		return false
+	}
+	if r.Sign() <= 0 || s.Sign() <= 0 {
+		return false
+	}
+	halfN := new(big.Int).Rsh(elliptic.P256().Params().N, 1)
+	if s.Cmp(halfN) > 0 {
 		return false
 	}
 
-	hash := sha256.Sum256([]byte(nonce))
-	return ecdsa.Verify(pubKey, hash[:], r, s)
+	return ecdsa.Verify(pubKey, authDigest(nonce), r, s)
 }
 
 func parseECDSASignature(sig []byte) (r, s *big.Int, err error) {

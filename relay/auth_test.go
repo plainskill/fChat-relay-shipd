@@ -1,13 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 )
 
@@ -46,8 +49,8 @@ func TestVerifySignature_Valid(t *testing.T) {
 	pubkeyHex := xHex + yHex
 
 	nonce := "test-nonce-1234"
-	hash := sha256.Sum256([]byte(nonce))
-	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash[:])
+	hash := authDigest(nonce)
+	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,8 +106,8 @@ func TestVerifySignature_WrongNonce(t *testing.T) {
 	pubkeyHex := xHex + yHex
 
 	nonce := "correct-nonce"
-	hash := sha256.Sum256([]byte(nonce))
-	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash[:])
+	hash := authDigest(nonce)
+	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +157,8 @@ func TestVerifySignature_HighSRejected(t *testing.T) {
 	pubkeyHex := xHex + yHex
 
 	nonce := "test-high-s"
-	hash := sha256.Sum256([]byte(nonce))
-	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash[:])
+	hash := authDigest(nonce)
+	r, s, err := ecdsa.Sign(rand.Reader, privKey, hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,6 +222,41 @@ func TestParseECDSASignature_Truncated(t *testing.T) {
 				t.Errorf("parseECDSASignature(%x) = nil error, want error", der)
 			}
 		})
+	}
+}
+
+func TestVerifySignature_RawP1363(t *testing.T) {
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := fmt.Sprintf("%064x%064x", privKey.PublicKey.X, privKey.PublicKey.Y)
+	nonce := "raw-nonce"
+	r, s, err := ecdsa.Sign(rand.Reader, privKey, authDigest(nonce))
+	if err != nil {
+		t.Fatal(err)
+	}
+	halfN := new(big.Int).Rsh(elliptic.P256().Params().N, 1)
+	if s.Cmp(halfN) > 0 {
+		s.Sub(elliptic.P256().Params().N, s)
+	}
+	raw := make([]byte, 64)
+	r.FillBytes(raw[:32])
+	s.FillBytes(raw[32:])
+	sigB64 := base64.RawURLEncoding.EncodeToString(raw)
+	if !VerifySignature(pubHex, sigB64, nonce) {
+		t.Error("raw P1363 signature rejected")
+	}
+	// Uppercase pubkey hex must verify and canonicalize identically.
+	if !VerifySignature(strings.ToUpper(pubHex), sigB64, nonce) {
+		t.Error("uppercase pubkey rejected")
+	}
+	canon, ok := CanonicalPubkey(strings.ToUpper(pubHex))
+	if !ok || canon != pubHex {
+		t.Errorf("CanonicalPubkey = %q,%v want %q,true", canon, ok, pubHex)
+	}
+	if VerifySignature(pubHex, sigB64, "other-nonce") {
+		t.Error("raw signature accepted for wrong nonce")
 	}
 }
 

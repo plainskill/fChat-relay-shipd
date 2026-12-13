@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 plainskill
 package relay
 
 import (
@@ -28,6 +30,7 @@ func NewStorage(dbPath string) (*Storage, error) {
 			timestamp INTEGER NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room_id, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp);
 
 		CREATE TABLE IF NOT EXISTS inboxes (
 			user_pubkey TEXT NOT NULL,
@@ -36,6 +39,7 @@ func NewStorage(dbPath string) (*Storage, error) {
 			PRIMARY KEY (user_pubkey, message_id)
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_inboxes_user_room ON inboxes(user_pubkey, room_id);
+		CREATE INDEX IF NOT EXISTS idx_inboxes_message ON inboxes(message_id);
 	`)
 	if err != nil {
 		db.Close()
@@ -45,8 +49,27 @@ func NewStorage(dbPath string) (*Storage, error) {
 	return &Storage{db: db}, nil
 }
 
+const maxSyncMessages = 1000
+
+func shortPubkey(pk string) string {
+	if len(pk) > 16 {
+		return pk[:16]
+	}
+	return pk
+}
+
 func (s *Storage) StoreForSubscribers(subscriberPubkeys []string, roomID string, data json.RawMessage, ts int64) {
-	result, err := s.db.Exec(
+	// Message row and inbox rows commit atomically: previously the message
+	// was inserted first and an inbox failure left an orphaned, unreachable
+	// message row behind.
+	tx, err := s.db.Begin()
+	if err != nil {
+		log.Printf("storage: failed to begin transaction: %v", err)
+		return
+	}
+	defer tx.Rollback()
+
+	result, err := tx.Exec(
 		"INSERT INTO messages (room_id, data, timestamp) VALUES (?, ?, ?)",
 		roomID, string(data), ts,
 	)
@@ -61,35 +84,24 @@ func (s *Storage) StoreForSubscribers(subscriberPubkeys []string, roomID string,
 		return
 	}
 
-	if len(subscriberPubkeys) == 0 {
-		return
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		log.Printf("storage: failed to begin transaction: %v", err)
-		return
-	}
-
-	stmt, err := tx.Prepare("INSERT OR IGNORE INTO inboxes (user_pubkey, message_id, room_id) VALUES (?, ?, ?)")
-	if err != nil {
-		tx.Rollback()
-		log.Printf("storage: failed to prepare inbox insert: %v", err)
-		return
-	}
-	defer stmt.Close()
-
-	for _, pk := range subscriberPubkeys {
-		_, err := stmt.Exec(pk, msgID, roomID)
+	if len(subscriberPubkeys) > 0 {
+		stmt, err := tx.Prepare("INSERT OR IGNORE INTO inboxes (user_pubkey, message_id, room_id) VALUES (?, ?, ?)")
 		if err != nil {
-			tx.Rollback()
-			log.Printf("storage: failed to add inbox entry for %s: %v", pk[:16], err)
+			log.Printf("storage: failed to prepare inbox insert: %v", err)
 			return
+		}
+		defer stmt.Close()
+
+		for _, pk := range subscriberPubkeys {
+			if _, err := stmt.Exec(pk, msgID, roomID); err != nil {
+				log.Printf("storage: failed to add inbox entry for %s: %v", shortPubkey(pk), err)
+				return
+			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("storage: failed to commit inbox entries: %v", err)
+		log.Printf("storage: failed to commit message: %v", err)
 	}
 }
 
@@ -98,8 +110,9 @@ func (s *Storage) GetMessages(userPubkey, roomID string, since int64) ([]json.Ra
 		SELECT m.data FROM inboxes i
 		JOIN messages m ON m.id = i.message_id
 		WHERE i.user_pubkey = ? AND i.room_id = ? AND m.timestamp > ?
-		ORDER BY m.timestamp`,
-		userPubkey, roomID, since,
+		ORDER BY m.timestamp, m.id
+		LIMIT ?`,
+		userPubkey, roomID, since, maxSyncMessages,
 	)
 	if err != nil {
 		return nil, err
